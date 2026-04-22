@@ -5,48 +5,75 @@ const ROW_ID = 'rodrigo'
 const DEBOUNCE_MS = 500
 const LS_KEY = 'tracker_state_rodrigo'
 
-type TrackerData = {
-  checklist: Record<string, unknown>
-  weights: Record<string, unknown>
-  notes: Record<string, unknown>
-  symptoms: Record<string, unknown>
+export type WeightEntry = { date: string; weight: number }
+
+export type TrackerData = {
+  checklist: Record<string, Record<string, boolean>>
+  weights: WeightEntry[]
+  notes: Record<string, string>
+  symptoms: Record<string, Record<string, number>>
 }
 
-type SyncStatus = 'synced' | 'syncing' | 'offline'
+export type SyncStatus = 'synced' | 'syncing' | 'offline'
 
-function loadFromLocalStorage(): TrackerData | null {
+const DEFAULT_STATE: TrackerData = {
+  checklist: {},
+  weights: [],
+  notes: {},
+  symptoms: {},
+}
+
+function loadFromLS(): TrackerData | null {
   try {
     const raw = localStorage.getItem(LS_KEY)
-    return raw ? JSON.parse(raw) : null
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed.weights)) parsed.weights = []
+    return parsed
   } catch {
     return null
   }
 }
 
-function saveToLocalStorage(data: TrackerData) {
+function saveToLS(data: TrackerData) {
   try {
     localStorage.setItem(LS_KEY, JSON.stringify(data))
-  } catch {
-    // ignore
-  }
+  } catch {}
 }
 
 export function useSupabaseStorage() {
-  const [data, setData] = useState<TrackerData>({
-    checklist: {},
-    weights: {},
-    notes: {},
-    symptoms: {},
-  })
+  const [data, setData] = useState<TrackerData>(DEFAULT_STATE)
   const [syncStatus, setSyncStatus] = useState<SyncStatus>('syncing')
   const [loaded, setLoaded] = useState(false)
-  const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const pendingWrite = useRef<TrackerData | null>(null)
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingRef = useRef<TrackerData | null>(null)
 
-  // Load initial data
+  const writeToSupabase = useCallback(async (d: TrackerData) => {
+    if (!supabase) {
+      setSyncStatus('synced')
+      return
+    }
+    setSyncStatus('syncing')
+    try {
+      const { error } = await supabase.from('tracker_state').upsert({
+        id: ROW_ID,
+        checklist: d.checklist,
+        weights: d.weights,
+        notes: d.notes,
+        symptoms: d.symptoms,
+        updated_at: new Date().toISOString(),
+      })
+      if (error) throw error
+      setSyncStatus('synced')
+      pendingRef.current = null
+    } catch {
+      setSyncStatus('offline')
+      pendingRef.current = d
+    }
+  }, [])
+
   useEffect(() => {
-    async function loadData() {
-      // Try Supabase first
+    async function load() {
       if (supabase) {
         try {
           const { data: row, error } = await supabase
@@ -54,16 +81,15 @@ export function useSupabaseStorage() {
             .select('*')
             .eq('id', ROW_ID)
             .maybeSingle()
-
           if (!error && row) {
             const loaded: TrackerData = {
               checklist: row.checklist ?? {},
-              weights: row.weights ?? {},
+              weights: Array.isArray(row.weights) ? row.weights : [],
               notes: row.notes ?? {},
               symptoms: row.symptoms ?? {},
             }
             setData(loaded)
-            saveToLocalStorage(loaded)
+            saveToLS(loaded)
             setSyncStatus('synced')
             setLoaded(true)
             return
@@ -72,96 +98,44 @@ export function useSupabaseStorage() {
           // fall through to localStorage
         }
       }
-
-      // Fallback to localStorage
-      const local = loadFromLocalStorage()
-      if (local) {
-        setData(local)
-      }
+      const local = loadFromLS()
+      if (local) setData(local)
       setSyncStatus(navigator.onLine ? 'synced' : 'offline')
       setLoaded(true)
     }
-
-    loadData()
+    load()
   }, [])
 
-  // Online/offline detection
   useEffect(() => {
-    const handleOnline = async () => {
-      setSyncStatus('syncing')
-      // Sync pending write if exists
-      if (pendingWrite.current && supabase) {
-        await writeToSupabase(pendingWrite.current)
-        pendingWrite.current = null
+    const onOnline = async () => {
+      if (pendingRef.current) {
+        await writeToSupabase(pendingRef.current)
       } else {
         setSyncStatus('synced')
       }
     }
-    const handleOffline = () => setSyncStatus('offline')
-
-    window.addEventListener('online', handleOnline)
-    window.addEventListener('offline', handleOffline)
+    const onOffline = () => setSyncStatus('offline')
+    window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
     return () => {
-      window.removeEventListener('online', handleOnline)
-      window.removeEventListener('offline', handleOffline)
+      window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
     }
-  }, [])
+  }, [writeToSupabase])
 
-  async function writeToSupabase(d: TrackerData) {
-    if (!supabase) {
-      setSyncStatus('synced')
-      return
-    }
-    setSyncStatus('syncing')
-    try {
-      const { error } = await supabase
-        .from('tracker_state')
-        .upsert({
-          id: ROW_ID,
-          checklist: d.checklist,
-          weights: d.weights,
-          notes: d.notes,
-          symptoms: d.symptoms,
-          updated_at: new Date().toISOString(),
-        })
-      if (error) throw error
-      setSyncStatus('synced')
-    } catch {
-      setSyncStatus('offline')
-      pendingWrite.current = d
-    }
-  }
+  const update = useCallback((newState: TrackerData) => {
+    setData(newState)
+    saveToLS(newState)
+    if (debounceRef.current) clearTimeout(debounceRef.current)
+    debounceRef.current = setTimeout(() => {
+      if (navigator.onLine) {
+        writeToSupabase(newState)
+      } else {
+        pendingRef.current = newState
+        setSyncStatus('offline')
+      }
+    }, DEBOUNCE_MS)
+  }, [writeToSupabase])
 
-  const updateData = useCallback((key: keyof TrackerData, value: unknown) => {
-    setData(prev => {
-      const next = { ...prev, [key]: value }
-      // Optimistic: save to localStorage immediately
-      saveToLocalStorage(next)
-      // Debounced Supabase write
-      if (debounceTimer.current) clearTimeout(debounceTimer.current)
-      debounceTimer.current = setTimeout(() => {
-        if (navigator.onLine) {
-          writeToSupabase(next)
-        } else {
-          pendingWrite.current = next
-          setSyncStatus('offline')
-        }
-      }, DEBOUNCE_MS)
-      return next
-    })
-  }, [])
-
-  // Expose a storage-like interface compatible with the original app
-  const storage = {
-    getItem: (key: string) => {
-      const k = key as keyof TrackerData
-      return data[k] ?? null
-    },
-    setItem: (key: string, value: unknown) => {
-      const k = key as keyof TrackerData
-      updateData(k, value)
-    },
-  }
-
-  return { storage, data, syncStatus, loaded }
+  return { data, update, syncStatus, loaded }
 }
